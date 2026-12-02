@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sky Stack — one-button stacking game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0714; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #0b0714; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+// Sky Stack — a one-button stacking game.
+// One prompt: "Build a one-button stacking game: a block slides back and forth,
+// press to drop it, the overhang falls off, stack as high as you can."
+// Controls: SPACE, click or tap drops the sliding block.
+// ?auto=1 plays itself (used to record honest gameplay footage).
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1280, H = 720;
+const BLOCK_H = 36;
+const BASE_W = 240;
+const AUTO = new URLSearchParams(location.search).get('auto') === '1';
+
+// Fit the fixed-size canvas into the window, keeping aspect.
+function fit() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + 'px';
+  canvas.style.height = Math.floor(H * s) + 'px';
+}
+window.addEventListener('resize', fit);
+fit();
+
+// Precomputed stars for the night sky.
+const stars = [];
+for (let i = 0; i < 110; i++) {
+  stars.push({ x: Math.random() * W, y: Math.random() * H * 0.7, r: Math.random() * 1.6 + 0.4, tw: Math.random() * Math.PI * 2 });
+}
+
+let blocks;      // settled blocks, bottom first: {x, w, hue}
+let mover;       // sliding block: {x, w, dir, speed, hue}
+let debris;      // falling overhang pieces: {x, y, w, hue, vy, vx, rot, vr, a}
+let score;
+let gameOver;
+let overTimer;
+let camY;        // camera offset so the tower top stays in view
+let flash;       // perfect-drop flash 0..1
+
+function reset() {
+  blocks = [{ x: (W - BASE_W) / 2, w: BASE_W, hue: 265 }];
+  mover = newBlock(blocks[0].w, 0);
+  debris = [];
+  score = 0;
+  gameOver = false;
+  overTimer = 0;
+  camY = 0;
+  flash = 0;
+}
+
+function newBlock(w, level) {
+  return {
+    x: 300,
+    w: w,
+    dir: 1,
+    speed: 2.6 + level * 0.25,
+    hue: (265 + level * 14) % 360
+  };
+}
+
+function topY() { return H - 90 - blocks.length * BLOCK_H; }
+
+function drop() {
+  if (gameOver) return;
+  const prev = blocks[blocks.length - 1];
+  const m = mover;
+  const left = Math.max(m.x, prev.x);
+  const right = Math.min(m.x + m.w, prev.x + prev.w);
+  const overlap = right - left;
+  if (overlap <= 4) {
+    // Total miss: the block tumbles away, game over.
+    debris.push({ x: m.x, y: topY(), w: m.w, hue: m.hue, vy: 1, vx: m.dir * 3, rot: 0, vr: m.dir * 0.06, a: 1 });
+    mover = null;
+    gameOver = true;
+    overTimer = 0;
+    return;
+  }
+  if (overlap < m.w) {
+    // Overhang shears off and falls.
+    const cutLeft = m.x < prev.x;
+    const cutW = m.w - overlap;
+    const cutX = cutLeft ? m.x : right;
+    debris.push({ x: cutX, y: topY(), w: cutW, hue: m.hue, vy: 0.5, vx: (cutLeft ? -1 : 1) * 1.5, rot: 0, vr: (cutLeft ? -1 : 1) * 0.04, a: 1 });
+  } else {
+    flash = 1; // perfect drop
+  }
+  blocks.push({ x: left, w: overlap, hue: m.hue });
+  score++;
+  // Keep the tower top near the upper third of the screen.
+  const targetCam = Math.max(0, (blocks.length * BLOCK_H) - 300);
+  camY = targetCam;
+  mover = newBlock(overlap, blocks.length);
+}
+
+function update(dt) {
+  if (mover && !gameOver) {
+    mover.x += mover.dir * mover.speed * dt;
+    if (mover.x <= 40) { mover.x = 40; mover.dir = 1; }
+    if (mover.x + mover.w >= W - 40) { mover.x = W - 40 - mover.w; mover.dir = -1; }
+    if (AUTO) {
+      // Drop when nearly aligned with the block below, with a small
+      // human-like error so the tower slowly narrows.
+      const prev = blocks[blocks.length - 1];
+      const err = 3 + Math.random() * 7;
+      if (Math.abs(mover.x - prev.x) <= err) drop();
+    }
+  }
+  for (const d of debris) {
+    d.vy += 0.35 * dt;
+    d.y += d.vy * dt;
+    d.x += d.vx * dt;
+    d.rot += d.vr * dt;
+    d.a -= 0.004 * dt;
+  }
+  debris = debris.filter(d => d.a > 0 && d.y < H + 80);
+  if (flash > 0) flash = Math.max(0, flash - 0.03 * dt);
+  if (gameOver) {
+    overTimer += dt;
+    if (AUTO && overTimer > 90) reset(); // auto mode restarts itself
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBlock(x, y, w, hue, glow) {
+  const g = ctx.createLinearGradient(x, y, x, y + BLOCK_H);
+  g.addColorStop(0, `hsl(${hue}, 85%, 64%)`);
+  g.addColorStop(1, `hsl(${(hue + 24) % 360}, 80%, 46%)`);
+  ctx.fillStyle = g;
+  if (glow) { ctx.shadowColor = `hsl(${hue}, 90%, 65%)`; ctx.shadowBlur = 24; }
+  roundRect(x, y, w, BLOCK_H, 7);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  roundRect(x + 6, y + 4, w - 12, 7, 4);
+  ctx.fill();
+}
+
+function draw() {
+  // Night sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#160a2e');
+  sky.addColorStop(0.55, '#0b0714');
+  sky.addColorStop(1, '#120a24');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // Twinkling stars.
+  const t = performance.now() / 1000;
+  for (const s of stars) {
+    ctx.globalAlpha = 0.35 + 0.35 * Math.sin(t * 1.6 + s.tw);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Moon.
+  ctx.fillStyle = '#f5e9c8';
+  ctx.beginPath();
+  ctx.arc(1120, 110, 42, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#e2d3a6';
+  ctx.beginPath();
+  ctx.arc(1106, 98, 9, 0, Math.PI * 2);
+  ctx.arc(1132, 122, 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.save();
+  ctx.translate(0, camY);
+
+  // Ground.
+  ctx.fillStyle = '#1b1030';
+  ctx.fillRect(0, H - 54, W, 54);
+  ctx.fillStyle = '#2a1a4d';
+  ctx.fillRect(0, H - 54, W, 4);
+
+  // Settled tower.
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    drawBlock(b.x, H - 90 - (i + 1) * BLOCK_H, b.w, b.hue, false);
+  }
+
+  // Sliding block.
+  if (mover) {
+    ctx.globalAlpha = 0.92;
+    drawBlock(mover.x, topY(), mover.w, mover.hue, true);
+    ctx.globalAlpha = 1;
+    // Guide line down to the tower.
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.moveTo(mover.x + mover.w / 2, topY() + BLOCK_H + 4);
+    ctx.lineTo(mover.x + mover.w / 2, H - 90 - blocks.length * BLOCK_H + BLOCK_H);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Falling debris.
+  for (const d of debris) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, d.a);
+    ctx.translate(d.x + d.w / 2, d.y + BLOCK_H / 2);
+    ctx.rotate(d.rot);
+    ctx.fillStyle = `hsl(${d.hue}, 80%, 50%)`;
+    roundRect(-d.w / 2, -BLOCK_H / 2, d.w, BLOCK_H, 7);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // Perfect-drop flash.
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${flash * 0.25})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = `rgba(255,255,255,${flash})`;
+    ctx.font = '700 34px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('PERFECT!', W / 2, 150);
+  }
+
+  // HUD.
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.font = '800 64px system-ui, sans-serif';
+  ctx.fillText(String(score), W / 2, 86);
+  ctx.font = '600 20px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText('S K Y   S T A C K', W / 2, 122);
+  if (!gameOver) {
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.font = '500 19px system-ui, sans-serif';
+    ctx.fillText(AUTO ? 'auto-playing — one button, one tower' : 'SPACE or CLICK to drop the block', W / 2, H - 18);
+  } else {
+    ctx.fillStyle = '#ff5d7a';
+    ctx.font = '800 54px system-ui, sans-serif';
+    ctx.fillText('GAME OVER', W / 2, 260);
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = '500 24px system-ui, sans-serif';
+    ctx.fillText('You stacked ' + score + (score === 1 ? ' block' : ' blocks') + (AUTO ? ' — restarting…' : ' — press R to play again'), W / 2, 306);
+  }
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(3, (now - last) / 16.667);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function onDrop() { drop(); }
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); onDrop(); }
+  if (e.code === 'KeyR' && gameOver) reset();
+});
+canvas.addEventListener('pointerdown', onDrop);
+
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
